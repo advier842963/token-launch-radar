@@ -1,11 +1,17 @@
-// Token radar, model "radar-2": one sealed snapshot in, one ranked board out.
+// Token radar, model "radar-3": one sealed snapshot in, one ranked board out.
 //
 // The board ranks protocols that record no token, by an implied launch
 // value the model derives from the snapshot's own figures only:
 //
-//   multiple   = the median market-cap-to-TVL ratio of the live-token
-//                protocols in the same category (at least 4 of them),
-//                else the median across all live-token protocols.
+//   multiple   = the category's median market-cap-to-TVL ratio among
+//                live-token protocols, shrunk toward the global median:
+//                (n x category median + K x global median) / (n + K),
+//                K = 4. A category with many live tokens speaks for
+//                itself; a category with one or two is mostly the
+//                global median with a nudge from its own sample. The
+//                raw category median is capped at 1.0x before shrinking,
+//                so one wild sample cannot set the multiple. Categories
+//                with no live token at all use the global median.
 //                The market, not a hardcoded number, sets the multiple.
 //   base       = tvl_usd x multiple
 //   growth     = clamp(change_7d, -50, 100) per cent, unknown counts as 0
@@ -16,6 +22,17 @@
 //   breadth    = 1 + 0.03 x min(chains - 1, 4)
 //                (TVL spread across more chains is worth a little more)
 //   implied    = max(1, round(base x growthMult x seasoning x breadth))
+//
+//   range      = the same product with the multiple replaced by the
+//                category's 25th and 75th percentile multiples, expressed
+//                as a ratio to the category's own median and applied to
+//                the shrunk multiple (the low ratio clamped to 0.05..1,
+//                the high ratio to 1..5). The range is the honest spread
+//                of what live tokens like this one are worth — a wide
+//                range means the category's market disagrees with
+//                itself. A category with fewer than two live tokens has
+//                no spread of its own to show, so it takes the global
+//                spread instead of a zero-width range.
 //
 // Nothing here names a protocol: the same function scores every row, and
 // every multiplier is computed from the snapshot at run time.
@@ -61,7 +78,9 @@ export interface ModelConstants {
   breadth_max_steps: number;
   multiple_floor: number;
   multiple_cap: number;
-  min_category_samples: number;
+  shrinkage_prior: number;
+  range_low_ratio_min: number;
+  range_high_ratio_max: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -76,11 +95,13 @@ export const MODEL: ModelConstants = {
   breadth_max_steps: 4,
   multiple_floor: 0.05,
   multiple_cap: 1.0,
-  min_category_samples: 4,
+  shrinkage_prior: 4,
+  range_low_ratio_min: 0.05,
+  range_high_ratio_max: 5,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries. */
 export const EARLY_ROWS = 160;
@@ -111,9 +132,14 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   model: {
     multiple: number;
     multiple_source: string;
+    multiple_p25: number;
+    multiple_p75: number;
+    category_samples: number;
     growth_pct: number;
     growth_multiplier: number;
     seasoning_multiplier: number;
@@ -136,11 +162,17 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   multiple: number;
   multiple_source: string;
+  multiple_p25: number;
+  multiple_p75: number;
+  category_samples: number;
   growth_multiplier: number;
   seasoning_multiplier: number;
   breadth_multiplier: number;
+  why: string[];
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -155,6 +187,16 @@ export interface LiveRow {
   mcap_to_tvl: number | null;
 }
 
+/** One category's multiple table row for the model tab. */
+export interface CategoryMultiple {
+  category: string;
+  samples: number;
+  median: number;
+  p25: number;
+  p75: number;
+  multiple: number;
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -167,7 +209,11 @@ export interface RadarData {
   early_size: number;
   live_size: number;
   global_multiple: number;
+  global_p25: number;
+  global_p75: number;
   category_multiples: Record<string, number>;
+  category_table: CategoryMultiple[];
+  board_medians: { tvl_usd: number; growth_pct: number; age_days: number; chains: number };
   watchlist: string[];
   rows: RadarRow[];
   live: LiveRow[];
@@ -195,6 +241,16 @@ function median(values: number[]): number | null {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** The q-th quantile of a list of numbers by linear interpolation; null when empty. */
+export function quantile(values: number[], q: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
 }
 
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
@@ -248,14 +304,42 @@ export function isRankable(p: SnapshotProtocol): boolean {
 /** The market multiples: one median mcap/TVL per category, plus the global one. */
 export interface Multiples {
   global: number;
-  byCategory: Map<string, number>;
+  globalLowRatio: number;
+  globalHighRatio: number;
+  byCategory: Map<string, { multiple: number; n: number; lowRatio: number; highRatio: number }>;
+}
+
+/**
+ * Shrinkage: (n x value + K x prior) / (n + K). A category with many
+ * live tokens keeps its own figure; a thin one is pulled toward the
+ * global figure, so one wild sample cannot set the multiple.
+ */
+function shrink(value: number, prior: number, n: number, k: number): number {
+  return (n * value + k * prior) / (n + k);
+}
+
+/**
+ * A quartile's ratio to its own median, clamped so the low side never
+ * exceeds the point value and the high side never exceeds five times it.
+ * The ratio carries the category's spread; applying it to the shrunk
+ * multiple keeps the range honest and always containing the point value.
+ */
+function spreadRatios(values: number[], model: ModelConstants): { low: number; high: number } {
+  const med = median(values) ?? 0;
+  if (med <= 0) return { low: 1, high: 1 };
+  const p25 = quantile(values, 0.25) ?? med;
+  const p75 = quantile(values, 0.75) ?? med;
+  const low = Math.min(1, Math.max(model.range_low_ratio_min, p25 / med));
+  const high = Math.min(model.range_high_ratio_max, Math.max(1, p75 / med));
+  return { low, high };
 }
 
 export function marketMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): Multiples {
   const live = snapshot.protocols.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.tvl_usd > 0);
-  const globalRaw = median(live.map((p) => p.mcap_usd! / p.tvl_usd)) ?? 0.2;
+  const ratios = live.map((p) => p.mcap_usd! / p.tvl_usd);
+  const globalRaw = median(ratios) ?? 0.2;
   const global = Math.min(model.multiple_cap, Math.max(model.multiple_floor, globalRaw));
-  const byCategory = new Map<string, number>();
+  const globalSpread = spreadRatios(ratios, model);
   const perCategory = new Map<string, number[]>();
   for (const p of live) {
     if (p.category === null) continue;
@@ -263,21 +347,44 @@ export function marketMultiples(snapshot: Snapshot, model: ModelConstants = MODE
     list.push(p.mcap_usd! / p.tvl_usd);
     perCategory.set(p.category, list);
   }
-  for (const [category, ratios] of perCategory) {
-    if (ratios.length < model.min_category_samples) continue;
-    const m = median(ratios);
-    if (m !== null) byCategory.set(category, Math.min(model.multiple_cap, Math.max(model.multiple_floor, m)));
+  const byCategory = new Map<string, { multiple: number; n: number; lowRatio: number; highRatio: number }>();
+  for (const [category, values] of perCategory) {
+    const n = values.length;
+    const catMedian = Math.min(model.multiple_cap, median(values) ?? globalRaw);
+    const multiple = Math.min(
+      model.multiple_cap,
+      Math.max(model.multiple_floor, shrink(catMedian, global, n, model.shrinkage_prior)),
+    );
+    const spread = n >= 2 ? spreadRatios(values, model) : globalSpread;
+    byCategory.set(category, { multiple, n, lowRatio: spread.low, highRatio: spread.high });
   }
-  return { global, byCategory };
+  return { global, globalLowRatio: globalSpread.low, globalHighRatio: globalSpread.high, byCategory };
 }
 
 /** The multiple one protocol gets, and where it came from. */
-export function multipleFor(p: SnapshotProtocol, multiples: Multiples): { multiple: number; source: string } {
+export function multipleFor(
+  p: SnapshotProtocol,
+  multiples: Multiples,
+): { multiple: number; source: string; n: number; p25: number; p75: number } {
   if (p.category !== null) {
     const m = multiples.byCategory.get(p.category);
-    if (m !== undefined) return { multiple: m, source: `${p.category} median` };
+    if (m !== undefined) {
+      return {
+        multiple: m.multiple,
+        source: `${p.category} median, ${m.n} live token${m.n === 1 ? '' : 's'}, shrunk toward the global median`,
+        n: m.n,
+        p25: m.multiple * m.lowRatio,
+        p75: m.multiple * m.highRatio,
+      };
+    }
   }
-  return { multiple: multiples.global, source: 'all live tokens median' };
+  return {
+    multiple: multiples.global,
+    source: 'all live tokens median',
+    n: 0,
+    p25: multiples.global * multiples.globalLowRatio,
+    p75: multiples.global * multiples.globalHighRatio,
+  };
 }
 
 /** The multipliers and the implied value one protocol gets under `model`. */
@@ -288,8 +395,13 @@ export function impliedValue(
   model: ModelConstants = MODEL,
 ): {
   implied: number;
+  impliedLow: number;
+  impliedHigh: number;
   multiple: number;
   multipleSource: string;
+  multipleP25: number;
+  multipleP75: number;
+  categorySamples: number;
   growthPct: number;
   growthMult: number;
   seasoningMult: number;
@@ -297,7 +409,7 @@ export function impliedValue(
   age: number | null;
 } {
   const age = ageDays(asOf, protocol.listed_at);
-  const { multiple, source } = multipleFor(protocol, multiples);
+  const { multiple, source, n, p25, p75 } = multipleFor(protocol, multiples);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
@@ -306,9 +418,26 @@ export function impliedValue(
       ? model.unknown_age_factor
       : model.seasoning_floor + (Math.min(Math.max(age, 0), model.seasoning_days) / model.seasoning_days) * model.seasoning_range;
   const breadthMult = 1 + model.breadth_step * Math.min(Math.max(protocol.chains.length - 1, 0), model.breadth_max_steps);
+  const rest = growthMult * seasoningMult * breadthMult;
   const base = protocol.tvl_usd * multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * seasoningMult * breadthMult));
-  return { implied, multiple, multipleSource: source, growthPct, growthMult, seasoningMult, breadthMult, age };
+  const implied = Math.max(1, Math.round(base * rest));
+  const impliedLow = Math.max(1, Math.round(protocol.tvl_usd * p25 * rest));
+  const impliedHigh = Math.max(1, Math.round(protocol.tvl_usd * p75 * rest));
+  return {
+    implied,
+    impliedLow,
+    impliedHigh,
+    multiple,
+    multipleSource: source,
+    multipleP25: p25,
+    multipleP75: p75,
+    categorySamples: n,
+    growthPct,
+    growthMult,
+    seasoningMult,
+    breadthMult,
+    age,
+  };
 }
 
 /** The snapshot's protocol by slug. */
@@ -357,9 +486,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token',
     age_days: s.v.age,
     implied_value_usd: s.v.implied,
+    implied_low_usd: s.v.impliedLow,
+    implied_high_usd: s.v.impliedHigh,
     model: {
       multiple: round4(s.v.multiple),
       multiple_source: s.v.multipleSource,
+      multiple_p25: round4(s.v.multipleP25),
+      multiple_p75: round4(s.v.multipleP75),
+      category_samples: s.v.categorySamples,
       growth_pct: s.v.growthPct,
       growth_multiplier: round4(s.v.growthMult),
       seasoning_multiplier: round4(s.v.seasoningMult),
@@ -384,7 +518,7 @@ function chainOf(p: SnapshotProtocol): string {
 }
 
 /** How much capital one farm position needs, from the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): number {
+export function capitalFor(p: SnapshotProtocol): number {
   if (p.tvl_usd >= 5_000_000_000) return 250;
   if (p.tvl_usd >= 1_000_000_000) return 150;
   if (p.tvl_usd >= 100_000_000) return 100;
@@ -392,11 +526,17 @@ function capitalFor(p: SnapshotProtocol): number {
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
-function holdDaysFor(age: number | null): number {
+export function holdDaysFor(age: number | null): number {
   if (age === null) return 30;
   if (age < 180) return 60;
   if (age < 365) return 45;
   return 30;
+}
+
+/** The gas a farm position costs over its hold: the first transaction, then about $2 a week. */
+export function farmGasUsd(capital: number, holdDays: number): number {
+  const first = capital >= 150 ? 8 : 4;
+  return first + 2 * Math.ceil(holdDays / 7);
 }
 
 /** The category's one action, in words a farmer can follow. */
@@ -479,8 +619,52 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+/** One row's "why this rank": short reasons drawn from its own figures against the board's medians. */
+export function whyStrings(
+  row: BoardRow,
+  medians: { tvl_usd: number; growth_pct: number; age_days: number; chains: number },
+  globalMultiple: number,
+): string[] {
+  const reasons: string[] = [];
+  const tvlRatio = row.tvl_usd / medians.tvl_usd;
+  const multRatio = row.model.multiple / globalMultiple;
+  if (tvlRatio >= 2) {
+    reasons.push(`TVL $${Math.round(row.tvl_usd / 1e6)}M is ${tvlRatio.toFixed(1)}x the board median of $${Math.round(medians.tvl_usd / 1e6)}M — the value starts here.`);
+  } else if (tvlRatio <= 0.5) {
+    reasons.push(`TVL $${Math.round(row.tvl_usd / 1e6)}M is below the board median of $${Math.round(medians.tvl_usd / 1e6)}M — the rank rests on its multiple and growth, not size.`);
+  } else {
+    reasons.push(`TVL $${Math.round(row.tvl_usd / 1e6)}M is close to the board median of $${Math.round(medians.tvl_usd / 1e6)}M.`);
+  }
+  if (multRatio >= 1.5) {
+    reasons.push(
+      `Its multiple ${row.model.multiple.toFixed(2)}x is ${multRatio.toFixed(1)}x the global median of ${globalMultiple.toFixed(2)}x — the market prices ${row.category ?? 'this kind of protocol'} richly.`,
+    );
+  } else if (multRatio <= 0.6) {
+    reasons.push(
+      `Its multiple ${row.model.multiple.toFixed(2)}x is below the global median of ${globalMultiple.toFixed(2)}x — a conservative multiple holds the value down.`,
+    );
+  } else {
+    reasons.push(`Its multiple ${row.model.multiple.toFixed(2)}x is near the global median of ${globalMultiple.toFixed(2)}x.`);
+  }
+  const g = row.model.growth_pct;
+  if (g >= 10) {
+    reasons.push(`TVL grew +${g.toFixed(1)}% in seven days, against a board median of ${medians.growth_pct.toFixed(1)}%.`);
+  } else if (g <= -20) {
+    reasons.push(`TVL fell ${g.toFixed(1)}% in seven days, against a board median of ${medians.growth_pct.toFixed(1)}% — the model marks it down.`);
+  }
+  if (row.age_days !== null && row.age_days >= 730) {
+    reasons.push(`Listed ${row.age_days} days ago — a long track record with no token yet.`);
+  } else if (row.age_days !== null && row.age_days < 90) {
+    reasons.push(`Listed only ${row.age_days} days ago — a young protocol, so the seasoning factor is small.`);
+  }
+  if (row.chains.length >= 4) {
+    reasons.push(`Deployed on ${row.chains.length} chains, wider than most of the board.`);
+  }
+  return reasons.slice(0, 4);
+}
+
 /** A board row's compact form for data.js, with the farm plan generated in the page. */
-export function radarRow(row: BoardRow): RadarRow {
+export function radarRow(row: BoardRow, why: string[]): RadarRow {
   return {
     rank: row.rank,
     slug: row.slug,
@@ -493,11 +677,17 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    implied_low_usd: row.implied_low_usd,
+    implied_high_usd: row.implied_high_usd,
     multiple: row.model.multiple,
     multiple_source: row.model.multiple_source,
+    multiple_p25: row.model.multiple_p25,
+    multiple_p75: row.model.multiple_p75,
+    category_samples: row.model.category_samples,
     growth_multiplier: row.model.growth_multiplier,
     seasoning_multiplier: row.model.seasoning_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
+    why,
   };
 }
 
@@ -508,9 +698,39 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const categoryMultiples: Record<string, number> = {};
+  const categoryTable: CategoryMultiple[] = [];
   for (const [k, v] of [...multiples.byCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    categoryMultiples[k] = round4(v);
+    categoryMultiples[k] = round4(v.multiple);
   }
+  // The multiple table: raw medians and quartiles beside the shrunk multiple the model uses.
+  const liveByCat = new Map<string, number[]>();
+  for (const p of snapshot.protocols) {
+    if (isPreToken(p) || p.mcap_usd === null || p.tvl_usd <= 0 || p.category === null) continue;
+    const list = liveByCat.get(p.category) ?? [];
+    list.push(p.mcap_usd / p.tvl_usd);
+    liveByCat.set(p.category, list);
+  }
+  for (const [category, values] of [...liveByCat.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const used = multiples.byCategory.get(category);
+    categoryTable.push({
+      category,
+      samples: values.length,
+      median: round4(Math.min(model.multiple_cap, median(values) ?? 0)),
+      p25: round4(quantile(values, 0.25) ?? 0),
+      p75: round4(quantile(values, 0.75) ?? 0),
+      multiple: used !== undefined ? round4(used.multiple) : round4(multiples.global),
+    });
+  }
+  const tvls = board.map((r) => r.tvl_usd).sort((a, b) => a - b);
+  const growths = board.map((r) => r.model.growth_pct).sort((a, b) => a - b);
+  const ages = board.map((r) => r.age_days ?? 0).sort((a, b) => a - b);
+  const chainCounts = board.map((r) => r.chains.length).sort((a, b) => a - b);
+  const medians = {
+    tvl_usd: median(tvls) ?? 0,
+    growth_pct: median(growths) ?? 0,
+    age_days: median(ages) ?? 0,
+    chains: median(chainCounts) ?? 1,
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -522,9 +742,13 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     early_size: early,
     live_size: live.length,
     global_multiple: round4(multiples.global),
+    global_p25: round4(multiples.global * multiples.globalLowRatio),
+    global_p75: round4(multiples.global * multiples.globalHighRatio),
     category_multiples: categoryMultiples,
+    category_table: categoryTable,
+    board_medians: medians,
     watchlist: snapshot.watchlist,
-    rows: board.map(radarRow),
+    rows: board.map((r) => radarRow(r, whyStrings(r, medians, multiples.global))),
     live,
   };
   return { board, radar };
@@ -589,6 +813,11 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
     for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (!Number.isSafeInteger(r.implied_low_usd) || r.implied_low_usd <= 0) return `${r.slug} has implied low ${r.implied_low_usd}`;
+    if (!Number.isSafeInteger(r.implied_high_usd) || r.implied_high_usd <= 0) return `${r.slug} has implied high ${r.implied_high_usd}`;
+    if (r.implied_low_usd > r.implied_value_usd || r.implied_value_usd > r.implied_high_usd) {
+      return `${r.slug} has a range that does not contain its implied value`;
+    }
   }
   return null;
 }

@@ -6,6 +6,10 @@
 
 Token Launch Radar ranks the DeFi protocols that record no token yet by the implied value of the token they might one day issue — derived from a sealed DefiLlama snapshot (TVL, seven-day growth, track record, chain breadth), with a farm plan for every protocol and a static dashboard to browse the board.
 
+## How it ranks (model radar-3)
+
+Implied value = TVL × multiple × growth × seasoning × breadth. The multiple is the median market-cap-to-TVL ratio of live-token protocols in the same category, shrunk toward the global median ((n × category median + 4 × global median) / (n + 4)), so a thin category cannot set the multiple from one wild sample. Each row also carries a plausible range from its category's 25th–75th percentile multiples, and a "why this rank" breakdown against the board's medians. The dashboard adds a side-by-side compare view and a costed farm plan per protocol. Nothing names a protocol: the same function scores every row.
+
 ## Run it
 
 ```sh

@@ -9,20 +9,22 @@
 <body>
 <header class="top">
   <div class="wrap">
-    <p class="eyebrow">Token Launch Radar · model radar-2</p>
+    <p class="eyebrow">Token Launch Radar · model radar-3</p>
     <h1>Which protocol's token would be worth the most?</h1>
-    <p class="lede">Every protocol below records no token in the sealed DefiLlama snapshot. The board ranks them by an implied launch value the model derives from the snapshot's own figures — TVL, seven-day growth, how long it has run, and how widely it is deployed. It does not predict whether or when any token launches.</p>
+    <p class="lede">Every protocol below records no token in the sealed DefiLlama snapshot. The board ranks them by an implied launch value the model derives from the snapshot's own figures — TVL, seven-day growth, how long it has run, and how widely it is deployed. Each row also carries a plausible range, from the spread of live-token multiples in its category, so a rank built on thin evidence shows its uncertainty. It does not predict whether or when any token launches.</p>
     <p class="meta" id="meta"></p>
   </div>
 </header>
 <main class="wrap">
   <nav class="tabs" aria-label="Views">
     <button type="button" id="tab-board" class="tab active">Board</button>
+    <button type="button" id="tab-compare" class="tab">Compare</button>
     <button type="button" id="tab-live" class="tab">Live tokens</button>
     <button type="button" id="tab-model" class="tab">How the model works</button>
   </nav>
 
   <section id="view-board" class="view">
+    <div id="spotlight" class="spotlight" aria-label="Top five protocols"></div>
     <div class="controls">
       <label class="ctl">Search
         <input id="q" type="search" placeholder="Name or slug…" autocomplete="off">
@@ -53,8 +55,30 @@
         <tbody id="rows"></tbody>
       </table>
     </div>
-    <p class="hint">Click a row for the protocol's detail view, its model breakdown and its farm plan.</p>
+    <p class="hint">Click a row for the protocol's detail view, its model breakdown, why it ranks where it does, and its farm plan. The small range under each value is the plausible range from its category's live-token spread.</p>
     <section id="detail" class="detail" hidden></section>
+  </section>
+
+  <section id="view-compare" class="view" hidden>
+    <p class="lede">Two protocols, side by side, on the same figures — TVL, growth, multiple, range and farm cost — so a rank can be checked rather than taken on trust.</p>
+    <div class="controls">
+      <label class="ctl">First
+        <select id="cmp-a"></select>
+      </label>
+      <label class="ctl">Second
+        <select id="cmp-b"></select>
+      </label>
+      <button type="button" id="cmp-swap" class="btn">Swap</button>
+    </div>
+    <div class="tablewrap">
+      <table id="compare-table">
+        <thead>
+          <tr><th></th><th id="cmp-a-head">—</th><th id="cmp-b-head">—</th></tr>
+        </thead>
+        <tbody id="compare-rows"></tbody>
+      </table>
+    </div>
+    <p class="hint">Pick any two rows from the board. The multiple shown is the shrunk category median; the range is the category's 25th–75th percentile spread applied to it.</p>
   </section>
 
   <section id="view-live" class="view" hidden>
@@ -73,14 +97,16 @@
     <h2>How the model works</h2>
     <p>Implied value = TVL × multiple × growth × seasoning × breadth. Every multiplier comes from the snapshot itself; no protocol name is ever special-cased.</p>
     <ul class="formula">
-      <li><strong>Multiple.</strong> The median market-cap-to-TVL ratio of live-token protocols in the same category (at least four of them), else the median across all live-token protocols. The market sets the multiple — this entry does not pick one by hand.</li>
+      <li><strong>Multiple.</strong> The median market-cap-to-TVL ratio of live-token protocols in the same category, shrunk toward the global median: (n × category median + 4 × global median) / (n + 4). A category with many live tokens speaks for itself; one with a single live token is mostly the global median with a nudge from its own sample. The raw category median is capped at 1.0× before shrinking, so one wild sample cannot set the multiple. Categories with no live token at all use the global median.</li>
+      <li><strong>Range.</strong> The same product with the multiple replaced by the category's 25th and 75th percentile multiples, expressed as a ratio to the category's own median and applied to the shrunk multiple (low ratio at most 1, high ratio at most 5). A wide range means the category's live tokens disagree about what they are worth. A category with fewer than two live tokens takes the global spread instead.</li>
       <li><strong>Growth.</strong> Seven-day TVL change, clamped to −50%…+100%, weighted at 0.35: 1 + 0.35 × change. A protocol shrinking fast is marked down; one growing fast is marked up, but never by more than 35%.</li>
       <li><strong>Seasoning.</strong> 0.75 + 0.25 × age in days / 1095, capped at three years; a protocol with no listing date counts as 0.85. A longer run with no token yet is a longer track record behind the launch value.</li>
       <li><strong>Breadth.</strong> 1 + 0.03 for each chain beyond the first, up to four extra chains: TVL spread across more chains is worth a little more.</li>
     </ul>
     <h3>Category multiples used</h3>
+    <p class="note">Raw medians and quartiles are the live tokens' own figures; the multiple used is the shrunk one. Thin categories show their small sample count, so the reader can see how much evidence each multiple rests on.</p>
     <table class="small">
-      <thead><tr><th>Category</th><th class="num">Median mcap / TVL</th></tr></thead>
+      <thead><tr><th>Category</th><th class="num">Live n</th><th class="num">Median</th><th class="num">25th</th><th class="num">75th</th><th class="num">Multiple used</th></tr></thead>
       <tbody id="mult-rows"></tbody>
     </table>
     <h3>What this board is not</h3>
