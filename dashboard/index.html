@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <p class="eyebrow">Token Launch Radar · model radar-2</p>
+    <h1>Which protocol's token would be worth the most?</h1>
+    <p class="lede">Every protocol below records no token in the sealed DefiLlama snapshot. The board ranks them by an implied launch value the model derives from the snapshot's own figures — TVL, seven-day growth, how long it has run, and how widely it is deployed. It does not predict whether or when any token launches.</p>
+    <p class="meta" id="meta"></p>
+  </div>
+</header>
+<main class="wrap">
+  <nav class="tabs" aria-label="Views">
+    <button type="button" id="tab-board" class="tab active">Board</button>
+    <button type="button" id="tab-live" class="tab">Live tokens</button>
+    <button type="button" id="tab-model" class="tab">How the model works</button>
+  </nav>
+
+  <section id="view-board" class="view">
+    <div class="controls">
+      <label class="ctl">Search
+        <input id="q" type="search" placeholder="Name or slug…" autocomplete="off">
+      </label>
+      <label class="ctl">Category
+        <select id="cat"><option value="">All categories</option></select>
+      </label>
+      <label class="ctl">Chain
+        <select id="chain"><option value="">All chains</option></select>
+      </label>
+      <label class="ctl check"><input id="watch" type="checkbox"> Watchlist only</label>
+      <button type="button" id="reset" class="btn">Reset</button>
+    </div>
+    <p class="count" id="count"></p>
+    <div class="tablewrap">
+      <table id="board">
+        <thead>
+          <tr>
+            <th data-sort="rank">#</th>
+            <th data-sort="name">Protocol</th>
+            <th data-sort="category">Category</th>
+            <th data-sort="chains">Chains</th>
+            <th data-sort="tvl_usd" class="num">TVL</th>
+            <th data-sort="change_7d" class="num">7d</th>
+            <th data-sort="implied_value_usd" class="num">Implied value</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p class="hint">Click a row for the protocol's detail view, its model breakdown and its farm plan.</p>
+    <section id="detail" class="detail" hidden></section>
+  </section>
+
+  <section id="view-live" class="view" hidden>
+    <p class="lede">These protocols already have a token that trades. The figures below are the market's own values — market cap and market-cap-to-TVL — not the model's. They are the comparables the model's multiple is built from, shown here so the board's numbers can be checked.</p>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th>Protocol</th><th>Category</th><th class="num">TVL</th><th class="num">Market cap</th><th class="num">Mcap / TVL</th><th class="num">7d</th></tr>
+        </thead>
+        <tbody id="live-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="view-model" class="view" hidden>
+    <h2>How the model works</h2>
+    <p>Implied value = TVL × multiple × growth × seasoning × breadth. Every multiplier comes from the snapshot itself; no protocol name is ever special-cased.</p>
+    <ul class="formula">
+      <li><strong>Multiple.</strong> The median market-cap-to-TVL ratio of live-token protocols in the same category (at least four of them), else the median across all live-token protocols. The market sets the multiple — this entry does not pick one by hand.</li>
+      <li><strong>Growth.</strong> Seven-day TVL change, clamped to −50%…+100%, weighted at 0.35: 1 + 0.35 × change. A protocol shrinking fast is marked down; one growing fast is marked up, but never by more than 35%.</li>
+      <li><strong>Seasoning.</strong> 0.75 + 0.25 × age in days / 1095, capped at three years; a protocol with no listing date counts as 0.85. A longer run with no token yet is a longer track record behind the launch value.</li>
+      <li><strong>Breadth.</strong> 1 + 0.03 for each chain beyond the first, up to four extra chains: TVL spread across more chains is worth a little more.</li>
+    </ul>
+    <h3>Category multiples used</h3>
+    <table class="small">
+      <thead><tr><th>Category</th><th class="num">Median mcap / TVL</th></tr></thead>
+      <tbody id="mult-rows"></tbody>
+    </table>
+    <h3>What this board is not</h3>
+    <p>It is not a prediction that any protocol will issue a token, or when. "Records no token" means the snapshot's DefiLlama record carries no token for it — a protocol on the list may still have a token its record does not carry. Farming is positioning, not a guarantee: no step in any farm plan promises a token, an airdrop or a payout, and no one should ever pay a fee to claim one.</p>
+  </section>
+</main>
+<footer class="wrap foot">
+  <p id="foot"></p>
+</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
